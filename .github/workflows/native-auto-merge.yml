@@ -1,0 +1,183 @@
+# native-auto-merge: REUSABLE workflow (on: workflow_call) that hands the merge of a PR into `dev` to GitHub (#11).
+# Goal: GitHub is the one merge authority for dev PRs; green PRs merge automatically and their branches are deleted.
+#
+# What it does, on every PR event the caller forwards (it reads the PR LIVE, never from the event payload):
+#   ON  : turns GitHub native auto-merge on (expectedHeadOid = the head it judged) when ALL hold:
+#         the PR is open; base is exactly `dev`; not a draft; the head branch is in this repository (fork PRs refused);
+#         no hold label (DEFAULT_HOLD below, any `blocker:*` or `do-not-merge*`, plus input hold-labels); and, when input
+#         high-paths is set, no changed path (new or old name) is a HIGH path, judged on a COMPLETE file list.
+#         GitHub then waits for the required checks of the repository rulesets and merges; delete_branch_on_merge
+#         (a repo setting) deletes the branch.
+#   OFF : turns auto-merge off when any of them stops holding (hold label added, base changed away from dev, back to draft,
+#         HIGH path pushed, file list incomplete).
+#   CLEAN: GitHub refuses to turn auto-merge on for a PR that is already mergeable ("clean status"). With input
+#         merge-when-clean (default true) the PR is re-read, judged again and merged with the head sha pinned (the merge
+#         API still applies every ruleset); otherwise the run ends with result clean-not-merged.
+#   UNSTABLE: mergeable but a non-required check is red: nothing is done (result unstable-waiting); a later event retries.
+# Malformed input (no PR number, missing base, missing label list, bad head sha, bad config) FAILS the run and turns
+# auto-merge off when it was on: unknown is never read as "ok to merge".
+#
+# Token: an org GitHub App installation token (inputs app-client-id + secret app-private-key; the App needs Contents and
+# Pull requests write). NOT the job GITHUB_TOKEN: a merge done for GITHUB_TOKEN does not start the `push` workflows on dev.
+# Safety: no checkout, no PR code is run; config reaches the script only through env. This job must NEVER be a required
+# status check (a newer event for the same PR can cancel a queued run).
+# Runner: same expression as pr-milestone.yml (private callers use the org self-hosted runners; input runs_on overrides).
+# Logic tests: tests/native_auto_merge/run.js (mock client). ASCII only.
+name: native-auto-merge
+on:
+  workflow_call:
+    inputs:
+      app-client-id:
+        type: string
+        required: true
+        description: 'Client id of the org GitHub App that enables auto-merge (needs Contents + Pull requests write)'
+      merge-method:
+        type: string
+        default: MERGE
+        description: 'MERGE | SQUASH | REBASE: the method the repo history uses'
+      hold-labels:
+        type: string
+        default: ''
+        description: 'Extra hold labels, comma separated (added to the built-in list)'
+      high-paths:
+        type: string
+        default: ''
+        description: 'JSON {"contains":[...],"globs":[...]}: a PR touching such a path is never auto-merged; empty = no path rule'
+      runs_on:
+        type: string
+        default: ''
+        description: 'JSON runs-on override; empty = org default'
+      merge-when-clean:
+        type: boolean
+        default: true
+        description: 'Merge (head sha pinned) when the PR is already mergeable and GitHub refuses auto-merge'
+    secrets:
+      app-private-key:
+        required: true
+permissions:
+  contents: read
+jobs:
+  auto-merge:
+    if: github.event.pull_request.number
+    runs-on: ${{ fromJSON(inputs.runs_on || (github.event.repository.private == false && (vars.PERDITIO_PUBLIC_CI_RUNS_ON || '["ubuntu-latest"]')) || '["self-hosted","Linux","X64","perditio"]') }}
+    timeout-minutes: 5
+    concurrency:
+      group: native-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      - name: Mint org App token
+        id: app
+        # SHA-pinned (privileged token minter). v3.2.0.
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Decide and set auto-merge
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          MERGE_METHOD: ${{ inputs.merge-method }}
+          HOLD_LABELS: ${{ inputs.hold-labels }}
+          HIGH_PATHS: ${{ inputs.high-paths }}
+          MERGE_WHEN_CLEAN: ${{ inputs.merge-when-clean }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const DEFAULT_HOLD = ['hold', 'do-not-merge', 'do not merge', 'status/hold', 'status/blocked', 'status/needs-kim', 'review:human-required'];
+            const { owner, repo } = context.repo;
+            const p = context.payload && context.payload.pull_request;
+            const number = p && Number.isInteger(p.number) && p.number > 0 ? p.number : null;
+            const finish = (result, msg, failed) => { core.setOutput('result', result); if (failed) core.setFailed('native-auto-merge: ' + msg); else core.notice('native-auto-merge: ' + result + ': ' + msg); };
+            if (!number) { finish('malformed', 'no pull request number in the event payload; nothing done', true); return; }
+            const method = String(process.env.MERGE_METHOD || '').trim().toUpperCase();
+            if (!['MERGE', 'SQUASH', 'REBASE'].includes(method)) { finish('malformed', 'merge-method must be MERGE, SQUASH or REBASE, got "' + process.env.MERGE_METHOD + '"; nothing done', true); return; }
+            const extra = String(process.env.HOLD_LABELS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+            const hold = new Set(DEFAULT_HOLD.concat(extra));
+            const isHold = (n) => hold.has(n) || n.startsWith('blocker:') || n.startsWith('do-not-merge');
+            let high = null;
+            const rawHigh = String(process.env.HIGH_PATHS || '').trim();
+            if (rawHigh) {
+              try { high = JSON.parse(rawHigh); } catch (e) { high = undefined; }
+              const okList = (a) => a === undefined || (Array.isArray(a) && a.every((s) => typeof s === 'string' && s.length > 0));
+              if (!high || typeof high !== 'object' || Array.isArray(high) || !okList(high.contains) || !okList(high.globs) || ((high.contains || []).length + (high.globs || []).length) === 0) {
+                finish('malformed', 'high-paths is not a JSON object with non-empty string lists "contains" / "globs"; nothing done', true); return;
+              }
+            }
+            // ** = any depth, * = inside one directory, ? = one character; anchored; case-insensitive; matched against "/" + path.
+            const globRe = (g) => new RegExp('^' + g.toLowerCase().split('**').map((part) => part.split('*').map((q) => q.split('?').map((s) => s.replace(/[.+^${}()|[\]\\]/g, '\\$&')).join('[^/]')).join('[^/]*')).join('.*') + '$');
+            const isHigh = (path) => { const x = '/' + String(path).toLowerCase(); return (high.contains || []).some((t) => x.includes(t.toLowerCase())) || (high.globs || []).some((g) => globRe(g.startsWith('/') ? g : '/' + g).test(x)); };
+
+            const read = async () => (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+            // decide(pr) -> {want: 'on'|'off'|'none', why} ; throws Error('malformed: ...') on data it cannot judge
+            const decide = async (pr) => {
+              if (!pr || typeof pr !== 'object') throw new Error('malformed: pull request read returned nothing');
+              if (pr.state !== 'open') return { want: 'none', why: 'the PR is ' + pr.state };
+              const base = pr.base && pr.base.ref;
+              if (typeof base !== 'string' || !base) throw new Error('malformed: the PR has no base branch');
+              const baseRepo = pr.base.repo && pr.base.repo.full_name;
+              if (typeof baseRepo !== 'string' || !baseRepo) throw new Error('malformed: the PR has no base repository');
+              const headRepo = pr.head && pr.head.repo && pr.head.repo.full_name;
+              if (typeof headRepo !== 'string' || !headRepo) return { want: 'off', why: 'the head repository is missing (deleted fork)' };
+              if (headRepo.toLowerCase() !== baseRepo.toLowerCase()) return { want: 'off', why: 'fork PR (' + headRepo + ')' };
+              if (base !== 'dev') return { want: 'off', why: 'base is ' + base + ', not dev' };
+              if (typeof pr.draft !== 'boolean') throw new Error('malformed: draft flag missing');
+              if (pr.draft) return { want: 'off', why: 'draft' };
+              if (!Array.isArray(pr.labels)) throw new Error('malformed: label list missing');
+              const names = pr.labels.map((l) => (l && typeof l.name === 'string') ? l.name.trim().toLowerCase() : null);
+              if (names.includes(null)) throw new Error('malformed: a label has no name');
+              const held = names.filter(isHold);
+              if (held.length) return { want: 'off', why: 'hold label ' + held.join(',') };
+              if (typeof (pr.head && pr.head.sha) !== 'string' || !/^[0-9a-f]{40}$/.test(pr.head.sha)) throw new Error('malformed: head sha missing');
+              if (high) {
+                const n = pr.changed_files;
+                if (!Number.isInteger(n) || n < 0) return { want: 'off', why: 'changed file count unknown, so the HIGH-path rule cannot be judged' };
+                if (n >= 3000) return { want: 'off', why: 'more than 3000 changed files: the file list cannot be read completely' };
+                let files;
+                try { files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: number, per_page: 100 }); }
+                catch (e) { return { want: 'off', why: 'file list unreadable (' + (e.status || e.message) + ')' }; }
+                if (!Array.isArray(files) || files.length !== n) return { want: 'off', why: 'file list incomplete (' + (Array.isArray(files) ? files.length : '?') + ' of ' + n + ')' };
+                const hits = [];
+                for (const f of files) {
+                  if (!f || typeof f.filename !== 'string' || !f.filename) return { want: 'off', why: 'a changed file has no name' };
+                  for (const x of [f.filename, f.previous_filename]) if (typeof x === 'string' && x && isHigh(x)) hits.push(x);
+                }
+                if (hits.length) return { want: 'off', why: 'HIGH path ' + hits.slice(0, 5).join(', ') + (hits.length > 5 ? ' (+' + (hits.length - 5) + ')' : '') };
+              }
+              return { want: 'on', why: 'open, base dev, not draft, same-repo head, no hold label' + (high ? ', no HIGH path' : '') };
+            };
+            const disable = async (pr, why, failed) => {
+              if (pr && pr.auto_merge && pr.node_id) {
+                await github.graphql('mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}', { id: pr.node_id });
+                finish('disabled', why + '; auto-merge turned OFF', failed);
+              } else finish(failed ? 'malformed' : 'off', why + '; auto-merge was not on', failed);
+            };
+
+            let pr;
+            try { pr = await read(); } catch (e) { finish('malformed', 'cannot read PR #' + number + ' (' + (e.status || e.message) + '); nothing done', true); return; }
+            let d;
+            try { d = await decide(pr); } catch (e) { await disable(pr, String(e.message), true); return; }
+            if (d.want === 'none') { finish('none', d.why + '; nothing done'); return; }
+            if (d.want === 'off') { await disable(pr, d.why); return; }
+            if (pr.auto_merge && String(pr.auto_merge.merge_method || '').toUpperCase() === method) { finish('already-on', d.why + '; auto-merge already on (' + method + ')'); return; }
+            if (typeof pr.node_id !== 'string' || !pr.node_id) { finish('malformed', 'PR node id missing; nothing done', true); return; }
+            try {
+              await github.graphql('mutation($id:ID!,$m:PullRequestMergeMethod!,$h:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$m,expectedHeadOid:$h}){pullRequest{number}}}', { id: pr.node_id, m: method, h: pr.head.sha });
+              finish('enabled', d.why + '; auto-merge ON (' + method + ', head ' + pr.head.sha + ')');
+              return;
+            } catch (e) {
+              const msg = String((e && e.message) || e);
+              if (/unstable status/i.test(msg)) { finish('unstable-waiting', 'mergeable but a non-required check is red; not merged, a later event retries'); return; }
+              if (!/clean status/i.test(msg)) { finish('error', 'enablePullRequestAutoMerge failed: ' + msg, true); return; }
+            }
+            // already mergeable: GitHub will not queue auto-merge
+            if (String(process.env.MERGE_WHEN_CLEAN) !== 'true') { finish('clean-not-merged', 'PR is already mergeable and merge-when-clean is off; not merged'); return; }
+            let again, d2;
+            try { again = await read(); d2 = await decide(again); } catch (e) { finish('error', 'second read before the merge failed (' + (e.status || e.message) + '); not merged', true); return; }
+            if (d2.want !== 'on' || again.head.sha !== pr.head.sha || again.base.ref !== 'dev') { finish('changed', 'the PR changed before the merge (' + d2.why + '); not merged'); return; }
+            try {
+              await github.rest.pulls.merge({ owner, repo, pull_number: number, sha: pr.head.sha, merge_method: method.toLowerCase() });
+              finish('merged-clean', d.why + '; already mergeable, merged at head ' + pr.head.sha + ' (' + method + ')');
+            } catch (e) { finish('error', 'merge of an already-mergeable PR failed (' + (e.status || '') + ' ' + e.message + ')', true); }
