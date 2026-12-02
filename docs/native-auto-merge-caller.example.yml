@@ -1,0 +1,22 @@
+# Copy to <repo>/.github/workflows/native-auto-merge.yml (one PR per repo). Turns GitHub native auto-merge on for a
+# same-repo, non-draft PR into dev with no hold label, and off again when that stops holding. GitHub merges once the
+# required checks of the repo's dev ruleset are green. Pin @<sha> to a reviewed commit of Perditio-Labs/.github.
+# Needs: repo setting allow_auto_merge=true, and an org GitHub App with Contents write + Pull requests write whose
+# client id is in an org variable and whose private key is in an org secret (names below are placeholders until that
+# App exists). The job is NEVER a required check.
+name: native-auto-merge
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled, edited]
+permissions:
+  contents: read
+jobs:
+  auto-merge:
+    uses: Perditio-Labs/.github/.github/workflows/native-auto-merge.yml@main
+    with:
+      app-client-id: ${{ vars.MERGE_APP_CLIENT_ID }}
+      merge-method: MERGE
+      # Optional: never auto-merge a PR touching these paths.
+      # high-paths: '{"contains":["auth","/.github/"],"globs":["**/*.sql"]}'
+    secrets:
+      app-private-key: ${{ secrets.MERGE_APP_PRIVATE_KEY }}
