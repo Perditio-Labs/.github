@@ -15,6 +15,13 @@
 # next push; the per-repo caller (docs/pr-milestone-caller.example.yml) honours all types.
 # Safety: never checks out or runs PR code; only GITHUB_TOKEN (pull-requests + issues write).
 # Private callers use org runners; public events default to GitHub-hosted. ASCII only.
+# Release audit (Codex is out of dev, Kim 2026-12-01): ONLY a release PR (base `main`, head ref `staging` or `release/<name>`) needs a
+# Codex audit. It fails unless a comment whose first line is `Codex audit R<n> head <current head sha>` and whose last non-empty line
+# is `AGREE` comes from github-actions[bot] or a user with write/maintain/admin permission; the newest such trusted comment on the
+# current head decides. Every other PR (dev, staging, a work branch into main) has no audit rule and reads no comments. Unreadable
+# comments or permission fail closed for release PRs only. Re-run: this org-required workflow runs only on pull_request events
+# (opened/synchronize/reopened), not issue_comment, so after the AGREE comment re-run the check: gh run rerun <run-id> (it re-reads
+# the live head and comments). Triggers are left alone. Undo: revert the PR that added this block.
 name: pr-milestone
 on:
   pull_request:
@@ -69,6 +76,36 @@ jobs:
             if (!number) { core.setFailed('pr-milestone: no pull_request in the event payload'); return; }
             // Re-fetch: milestoned/demilestoned payloads can be stale.
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+            const headRef = String((pr.head || {}).ref || '');
+            const releasePr = (pr.base || {}).ref === 'main' && (headRef === 'staging' || headRef.startsWith('release/'));
+            if (releasePr) {
+              const head = String((pr.head || {}).sha || '');
+              let auditFail = '';
+              try {
+                if (!/^[0-9a-f]{40}$/.test(head)) throw new Error('the PR head sha is unreadable');
+                const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 });
+                const lines = (c) => String(c.body || '').split(/\r?\n/);
+                const mine = comments.filter((c) => { const m = /^Codex audit R\d+ head ([0-9a-f]{40})$/.exec(lines(c)[0]); return m && m[1] === head; });
+                let decided = false;
+                for (const c of mine.reverse()) {
+                  const login = c.user && c.user.login;
+                  if (!login) continue;
+                  let trusted = login === 'github-actions[bot]' && c.user.type === 'Bot';
+                  if (!trusted) {
+                    try {
+                      const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: login });
+                      trusted = ['write', 'maintain', 'admin'].includes(access.permission);
+                    } catch (e) { if (e.status !== 404) throw e; }
+                  }
+                  if (!trusted) continue;
+                  const ls = lines(c); while (ls.length && ls[ls.length - 1].trim() === '') ls.pop();
+                  if (ls[ls.length - 1] === 'AGREE') decided = true; else auditFail = 'the newest trusted Codex audit comment for this head does not end with AGREE';
+                  break;
+                }
+                if (!decided && !auditFail) auditFail = 'no Codex audit comment ending in AGREE from a writer for head ' + head;
+              } catch (e) { auditFail = 'could not read the audit comments or permission (' + (e.status || e.message) + ')'; }
+              if (auditFail) core.setFailed(`PR #${number} is a release PR (${headRef} -> main): ${auditFail}. Post "Codex audit R<n> head <sha>" ... AGREE, then re-run this check (gh run rerun).`);
+            }
             const target = String(process.env.TARGET_VERSION || '').trim();
             if (target && !parse(target)) { core.setFailed('pr-milestone: target_version must be a valid version'); return; }
             const ms = pr.milestone;

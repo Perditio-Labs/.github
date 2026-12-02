@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- pr-milestone requires a Codex AGREE comment on the current head only for release PRs (base main, head staging or release/*); no other PR has an audit rule. After the AGREE comment re-run the check (gh run rerun).
+- metadata-guard asks for a reviewer only on release PRs and uses the org runner expression.
+
 ### Fixed
 
 - Bound initial-release history to 500 commits, fail invalid release tags, and
