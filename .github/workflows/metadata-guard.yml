@@ -1,5 +1,5 @@
 name: metadata-guard
-# Runs on GitHub-hosted ubuntu-latest. NON-FATAL: it ANNOTATES + comments missing metadata
+# Runs on the org runners (public repos fall back to the PERDITIO_PUBLIC_CI_RUNS_ON variable, as pr-milestone does). NON-FATAL: it ANNOTATES + comments missing metadata
 # (core.warning) instead of failing the run, so it does not emit GitHub failure-notification
 # emails. Pure github-script.
 # dependabot[bot] is exempt (its PRs carry none of the required metadata) - W1.11.
@@ -15,7 +15,7 @@ permissions:
 jobs:
   guard:
     if: ${{ github.actor != 'dependabot[bot]' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event.repository.private == false && (vars.PERDITIO_PUBLIC_CI_RUNS_ON || '["ubuntu-latest"]')) || '["self-hosted","Linux","X64","perditio"]') }}
     steps:
       - uses: actions/github-script@v7
         with:
@@ -25,6 +25,7 @@ jobs:
             const labels = (obj.labels || []).map(l => l.name);
             const body = obj.body || '';
             const missing = [];
+            let isRelease = false;
             if (!obj.assignees || obj.assignees.length === 0) missing.push('assignee');
             if (!labels.some(l => /^P[0-3]$/.test(l))) missing.push('priority label (P0-P3)');
             if (!labels.some(l => l.startsWith('area:') || l.startsWith('type:'))) missing.push('area:/type: label');
@@ -33,8 +34,11 @@ jobs:
             if (isPR) {
               if (!/Actual[^\n]*\d/i.test(body)) missing.push('Actual (hrs)');
               if (!/(closes|fixes|resolves)\s+#\d+/i.test(body)) missing.push('linked issue (Closes #N)');
-              const revs = (context.payload.pull_request.requested_reviewers || []).length + (context.payload.pull_request.requested_teams || []).length;
-              if (revs === 0) missing.push('reviewer');
+              // Reviewer is required only for a release PR (base main, head staging or release/<name>); Codex is out of dev.
+              const pp = context.payload.pull_request;
+              isRelease = ((pp.base || {}).ref === 'main') && (((pp.head || {}).ref === 'staging') || String((pp.head || {}).ref || '').startsWith('release/'));
+              const revs = (pp.requested_reviewers || []).length + (pp.requested_teams || []).length;
+              if (isRelease && revs === 0) missing.push('reviewer');
             }
             const n = obj.number;
             const MARK = '<!-- metadata-guard -->';
@@ -48,7 +52,7 @@ jobs:
               const msg = MARK + '\nmetadata-guard: missing required field(s) -> ' + missing.join(', ') +
                 '. See governance/metrics-and-metadata-standard.md. Every ' + (isPR ? 'PR' : 'issue') +
                 ' needs assignee + priority + area/type label + milestone + Estimate' +
-                (isPR ? ' + Actual + linked issue + reviewer' : '') + '.';
+                (isPR ? ' + Actual + linked issue' + (isRelease ? ' + reviewer' : '') : '') + '.';
               if (prior) { await github.rest.issues.updateComment({ ...context.repo, comment_id: prior.id, body: msg }); }
               else { await github.rest.issues.createComment({ ...context.repo, issue_number: n, body: msg }); }
               if (!isPR) { try { await github.rest.issues.addLabels({ ...context.repo, issue_number: n, labels: ['needs-metadata'] }); } catch (e) {} }

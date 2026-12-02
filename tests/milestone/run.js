@@ -25,9 +25,13 @@ function mock(state) {
         listMilestones: async (a) => ({ data: state.ms.filter((m) => a.state === 'all' || m.state === a.state) }),
         createMilestone: rec('createMilestone', async (a) => { if (state.ms.some((m) => m.title === a.title)) { const e = new Error('exists'); e.status = 422; throw e; } const m = { number: 100 + state.ms.length, title: a.title, state: 'open', html_url: 'u/' + a.title }; state.ms.push(m); return { data: m }; }),
         updateMilestone: rec('updateMilestone', async (a) => { const m = state.ms.find((x) => x.number === a.milestone_number); for (const k of ['state', 'due_on', 'description']) if (a[k] !== undefined) m[k] = a[k]; return { data: m }; }),
+        listComments: async () => { if (state.commentsFail) { const e = new Error('boom'); e.status = 500; throw e; } return { data: state.comments || [] }; },
+        createComment: rec('createComment', async () => ({})),
+        updateComment: rec('updateComment', async () => ({})),
         update: rec('issues.update', async (a) => { if (state.prs && state.prs[a.issue_number] && !state.denyUpdate) state.prs[a.issue_number].milestone = { number: a.milestone, title: 'assigned' }; if (state.denyUpdate) { const e = new Error('forbidden'); e.status = 403; throw e; } return {}; }),
       },
       repos: {
+        getCollaboratorPermissionLevel: rec('perm', async (a) => { if (state.permFail) { const e = new Error('boom'); e.status = 500; throw e; } return { data: { permission: (state.perms || {})[a.username] || 'none' } }; }),
         listTags: async () => ({ data: state.tags.map((name) => ({ name })) }),
         compareCommitsWithBasehead: async (a) => ({ data: { status: (state.diverged || []).includes(a.basehead.split('...')[0]) ? 'diverged' : 'ahead', commits: state.commits } }),
         listCommits: rec('listCommits', async (a) => {
@@ -61,6 +65,13 @@ async function runRel(org, tag, state, dry = false, release = null) {
   process.env.IN_TAG = tag; process.env.DRY = String(dry); process.env.APPEND = 'true'; process.env.VERSION = state.version || ''; process.env.PREVIOUS_TAG = state.previous || '';
   const m = mock(state);
   const ctx = { repo: { owner: 'o', repo: 'r' }, payload: release ? { release } : {}, ref: '' };
+  await new AsyncFunction('github', 'context', 'core', s)(m.github, ctx, m.core);
+  return m;
+}
+async function runMg(payload) {
+  const s = wf('this-org', 'metadata-guard.yml');
+  const m = mock({ prs: {}, ms: [], tags: [] });
+  const ctx = { repo: { owner: 'o', repo: 'r' }, payload: { pull_request: { number: 7, labels: [], assignees: [], body: '', ...payload } } };
   await new AsyncFunction('github', 'context', 'core', s)(m.github, ctx, m.core);
   return m;
 }
@@ -241,6 +252,39 @@ const M = (number, title, state = 'open') => ({ number, title, state, html_url: 
     edge.prs[7].state = 'closed';
     m = await runPr(org, 'enforce', edge);
     ok(!m.out.failed, 'historical closed PR retains closed version milestone');
+    // Release-only Codex audit (Codex is out of dev): pr-milestone
+    const HEAD = 'a'.repeat(40), OLD = 'b'.repeat(40);
+    const rp = (base, head, sha = HEAD) => ({ 7: { number: 7, milestone: M(1, '1.3.18'), base: { ref: base }, head: { ref: head, sha } } });
+    const cmt = (login, body, type = 'User') => ({ user: { login, type }, body });
+    const agree = (sha = HEAD) => 'Codex audit R1 head ' + sha + '\n\nfindings fixed\n\nAGREE\n';
+    const auditRun = (base, head, comments, extra = {}) => runPr(org, 'enforce', { prs: rp(base, head), ms: [], tags: [], comments, perms: { writer: 'write', reader: 'read' }, ...extra });
+    m = await auditRun('dev', 'dev-feat/1-x', []); ok(!m.out.failed && !m.calls.some((c) => c[0] === 'perm'), 'dev PR with no audit passes');
+    m = await auditRun('staging', 'dev', []); ok(!m.out.failed, 'dev into staging needs no audit');
+    m = await auditRun('main', 'main-feat/1-x', []); ok(!m.out.failed, 'work branch into main has no audit rule');
+    m = await auditRun('main', 'staging', []); ok(m.out.failed && /release PR/.test(m.out.failed), 'staging into main without AGREE fails');
+    m = await auditRun('main', 'staging', [cmt('writer', agree())]); ok(!m.out.failed, 'AGREE on current head by a writer passes: ' + m.out.failed);
+    m = await auditRun('main', 'staging', [cmt('writer', agree(OLD))]); ok(m.out.failed, 'AGREE on an old head fails');
+    m = await auditRun('main', 'staging', [cmt('reader', agree())]); ok(m.out.failed, 'AGREE by a read-only user fails');
+    m = await auditRun('main', 'staging', [cmt('writer', 'Codex audit R1 head ' + HEAD + '\n\nDISAGREE\n')]); ok(m.out.failed, 'DISAGREE last line fails');
+    m = await auditRun('main', 'staging', [cmt('writer', 'Codex audit R1 head ' + HEAD + '\nAGREE\nbut see below')]); ok(m.out.failed, 'AGREE not on the last line fails');
+    m = await auditRun('main', 'release/1.2', [cmt('writer', agree())]); ok(!m.out.failed, 'release/1.2 into main with AGREE passes');
+    m = await auditRun('main', 'release/1.2', []); ok(m.out.failed, 'release/1.2 into main without AGREE fails');
+    m = await auditRun('main', 'staging', [cmt('github-actions[bot]', agree(), 'Bot')]); ok(!m.out.failed, 'AGREE by github-actions[bot] passes');
+    m = await auditRun('main', 'staging', [cmt('writer', agree()), cmt('writer', 'Codex audit R2 head ' + HEAD + '\nDISAGREE')]); ok(m.out.failed, 'newer trusted DISAGREE supersedes AGREE');
+    m = await auditRun('main', 'staging', [cmt('writer', agree()), cmt('reader', 'Codex audit R2 head ' + HEAD + '\nDISAGREE')]); ok(!m.out.failed, 'untrusted newer comment cannot block');
+    m = await auditRun('main', 'staging', [cmt('writer', agree())], { commentsFail: true }); ok(m.out.failed && /could not read/.test(m.out.failed), 'unreadable comments fail closed on a release PR');
+    m = await auditRun('main', 'staging', [cmt('writer', agree())], { permFail: true }); ok(m.out.failed && /could not read/.test(m.out.failed), 'unreadable permission fails closed on a release PR');
+    m = await auditRun('dev', 'dev-feat/1-x', [], { commentsFail: true, permFail: true }); ok(!m.out.failed, 'unreadable data never blocks a non-release PR');
+    // metadata-guard: reviewer only on a release PR
+    const body = 'Estimate (hrs): 1\nActual (hrs): 1\nCloses #1';
+    const full = { assignees: [{ login: 'x' }], labels: [{ name: 'P1' }, { name: 'type:feature' }], milestone: { number: 1 }, body };
+    const warned = (mm) => mm.calls.filter((c) => c[0] === 'createComment').map((c) => c[1].body).join('|');
+    m = await runMg({ ...full, base: { ref: 'dev' }, head: { ref: 'dev-feat/1-x' } }); ok(!/reviewer/.test(warned(m)) && !m.calls.some((c) => c[0] === 'createComment'), 'metadata-guard: no reviewer ask on a dev PR');
+    m = await runMg({ ...full, base: { ref: 'main' }, head: { ref: 'main-feat/1-x' } }); ok(!/reviewer/.test(warned(m)), 'metadata-guard: no reviewer ask on a work branch into main');
+    m = await runMg({ ...full, base: { ref: 'main' }, head: { ref: 'staging' } }); ok(/reviewer/.test(warned(m)), 'metadata-guard: reviewer asked on staging into main');
+    m = await runMg({ ...full, base: { ref: 'main' }, head: { ref: 'release/1.2' } }); ok(/reviewer/.test(warned(m)), 'metadata-guard: reviewer asked on release/1.2 into main');
+    m = await runMg({ ...full, base: { ref: 'main' }, head: { ref: 'staging' }, requested_reviewers: [{ login: 'r' }] }); ok(!/reviewer/.test(warned(m)), 'metadata-guard: release PR with a reviewer is not nagged');
+    m = await runMg({ ...full, assignees: [], base: { ref: 'dev' }, head: { ref: 'dev-feat/1-x' } }); ok(/assignee/.test(warned(m)) && !/reviewer/.test(warned(m)), 'metadata-guard: other gaps still reported, no reviewer wording');
     // non-version tag
     m = await runRel(org, 'nightly', rs()); ok(m.calls.length === 0 && m.out.failed, org + ' non-version tag fails explicitly');
   }
